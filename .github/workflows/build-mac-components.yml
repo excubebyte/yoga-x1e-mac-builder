@@ -1,0 +1,512 @@
+name: Build X1E macOS Components (xcode-27)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Upstream Snapdragon-Hackintosh repository (owner/repo)"
+        required: false
+        default: "sqlsec/Snapdragon-Hackintosh"
+      upstream_ref:
+        description: "Pinned commit SHA matching your WSL kernel tree"
+        required: false
+        default: "3563c007c6de461a9c6899f8e0ffe091dbd8e971"
+      rust_nightly:
+        description: "Pinned Rust nightly toolchain for NativeMetal arm64e build-std"
+        required: false
+        default: "nightly-2026-09-05"
+      rust_opt_level:
+        description: "RUSTFLAGS opt-level for native-metal-v2-ffi"
+        required: false
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-x1e-mac-components-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-mac-components:
+    name: Build 4 Mac Components on xcode-27
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      COPYFILE_DISABLE: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      NATIVEMETAL_COMMIT: "f884d7ea60213e366d6b3da4d3427ac151b41ad2"
+      MESA_COMMIT: "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+      UPSTREAM_REPO: ${{ inputs.upstream_repo || 'sqlsec/Snapdragon-Hackintosh' }}
+      UPSTREAM_REF: ${{ inputs.upstream_ref || '3563c007c6de461a9c6899f8e0ffe091dbd8e971' }}
+      RUST_NIGHTLY: ${{ inputs.rust_nightly || 'nightly-2026-09-05' }}
+      RUST_OPT_LEVEL: ${{ inputs.rust_opt_level || '3' }}
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Preflight xcode-27 & macOS 27 SDK
+        id: env
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "Host arch: $ARCH"
+          test "$ARCH" = "arm64"
+          sw_vers
+          xcodebuild -version
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "SDK path: $SDK"
+          echo "SDK version: $SDK_VER"
+          test -d "$SDK/System/Library/PrivateFrameworks/IOGPU.framework" || {
+            echo "::error::PrivateFrameworks/IOGPU.framework missing in $SDK"
+            exit 1
+          }
+          echo "sdk_path=$SDK" >> "$GITHUB_OUTPUT"
+          echo "sdk_version=$SDK_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned upstream Snapdragon-Hackintosh
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          rm -rf "$UPSTREAM"
+          git init -q "$UPSTREAM"
+          git -C "$UPSTREAM" remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          git -C "$UPSTREAM" fetch --depth 1 origin "$UPSTREAM_REF"
+          git -C "$UPSTREAM" checkout -q FETCH_HEAD
+          RESOLVED="$(git -C "$UPSTREAM" rev-parse HEAD)"
+          echo "Upstream resolved commit: $RESOLVED"
+          test "$RESOLVED" = "$UPSTREAM_REF"
+
+      - name: Install Homebrew build tools and Rust nightly
+        id: tools
+        run: |
+          set -euo pipefail
+          brew install meson ninja bison
+          if brew info llvm@22 >/dev/null 2>&1; then
+            brew install llvm@22
+            OBJCOPY="$(brew --prefix llvm@22)/bin/llvm-objcopy"
+          else
+            brew install llvm
+            OBJCOPY="$(brew --prefix llvm)/bin/llvm-objcopy"
+          fi
+          test -x "$OBJCOPY"
+          echo "objcopy=$OBJCOPY" >> "$GITHUB_OUTPUT"
+
+          PY_BIN=""
+          for candidate in /opt/homebrew/bin/python3 "$(which python3 || true)"; do
+            if [ -x "$candidate" ]; then
+              if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+                PY_BIN="$candidate"
+                break
+              fi
+            fi
+          done
+          if [ -z "$PY_BIN" ]; then
+            brew install python@3.12
+            PY_BIN="$(brew --prefix python@3.12)/bin/python3.12"
+          fi
+          echo "python_bin=$PY_BIN" >> "$GITHUB_OUTPUT"
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rust-src
+          cargo "+${RUST_NIGHTLY}" --version
+          rustc "+${RUST_NIGHTLY}" --version
+
+      - name: Prepare NativeMetal & Mesa sources
+        id: sources
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          WORK="$RUNNER_TEMP/x1e-native-metal"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          git clone -q https://github.com/UniXNU/NativeMetal.git src
+          git -C src checkout -q "$NATIVEMETAL_COMMIT"
+          git -C src apply --whitespace=nowarn "$UPSTREAM/tools/stage4-native-metal/patches/NativeMetal-x1e-v59.patch"
+
+          git clone -q --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          git -C mesa checkout -q "$MESA_COMMIT"
+          git -C mesa apply --whitespace=nowarn "$UPSTREAM/tools/stage4-native-metal/patches/mesa-85fda3b-x1e-ir3.patch"
+
+          "${{ steps.tools.outputs.python_bin }}" -m venv venv
+          venv/bin/pip install -q mako pyyaml packaging
+
+          MESA_PATCH_HASH="$(shasum -a 256 "$UPSTREAM/tools/stage4-native-metal/patches/mesa-85fda3b-x1e-ir3.patch" | awk '{print $1}')"
+          NM_PATCH_HASH="$(shasum -a 256 "$UPSTREAM/tools/stage4-native-metal/patches/NativeMetal-x1e-v59.patch" | awk '{print $1}')"
+          echo "mesa_patch_hash=$MESA_PATCH_HASH" >> "$GITHUB_OUTPUT"
+          echo "nm_patch_hash=$NM_PATCH_HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached Mesa arm64e archives
+        id: mesa-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/x1e-native-metal/build-mesa-arm64e
+          key: mesa-arm64e-${{ env.MESA_COMMIT }}-${{ steps.sources.outputs.mesa_patch_hash }}-sdk-${{ steps.env.outputs.sdk_version }}
+
+      - name: Restore cached Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ env.NATIVEMETAL_COMMIT }}-${{ steps.sources.outputs.nm_patch_hash }}-${{ env.RUST_NIGHTLY }}
+          restore-keys: |
+            cargo-${{ env.NATIVEMETAL_COMMIT }}-
+            cargo-
+
+      - name: Build Mesa arm64e static compiler archives (11 libs)
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/x1e-native-metal"
+          cd "$WORK"
+          export PATH="$WORK/venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+          SDK="${{ steps.env.outputs.sdk_path }}"
+          printf "[binaries]\npython = '%s'\npython3 = '%s'\n" "$WORK/venv/bin/python3" "$WORK/venv/bin/python3" > "$WORK/mesa-native.ini"
+          CC="xcrun clang" CXX="xcrun clang++" \
+          CFLAGS="-target arm64e-apple-macos27.0 -isysroot $SDK" \
+          CXXFLAGS="-target arm64e-apple-macos27.0 -isysroot $SDK" \
+          LDFLAGS="-target arm64e-apple-macos27.0 -isysroot $SDK" \
+          meson setup build-mesa-arm64e mesa --native-file "$WORK/mesa-native.ini" \
+            -Dbuildtype=release -Dplatforms= -Dgallium-drivers=softpipe -Dvulkan-drivers= -Dglx=disabled -Degl=disabled \
+            -Dopengl=true -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dshared-llvm=disabled -Dfreedreno-kmds= \
+            -Dtools=freedreno -Dxmlconfig=disabled -Dzstd=disabled -Dexpat=disabled -Dlibunwind=disabled -Dvalgrind=disabled
+          ninja -C build-mesa-arm64e \
+            src/c11/impl/libmesa_util_c11.a \
+            src/compiler/isaspec/libisaspec.a \
+            src/compiler/libcompiler.a \
+            src/compiler/nir/libnir.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/isa/libir3decode.a \
+            src/freedreno/isa/libir3encode.a \
+            src/util/blake3/libblake3.a \
+            src/util/libmesa_util.a \
+            src/util/libmesa_util_simd.a
+
+      - name: "[1/4] Build NativeAdrenoMetalV2.bundle (arm64e, v59)"
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          WORK="$RUNNER_TEMP/x1e-native-metal"
+          SRC="$WORK/src"
+          MESA_SRC="$WORK/mesa"
+          MESA_BLD="$WORK/build-mesa-arm64e"
+          OBJ="$WORK/build-bundle/obj"
+          BUNDLE="$WORK/build-bundle/NativeAdrenoMetalV2.bundle"
+          SDK="${{ steps.env.outputs.sdk_path }}"
+          OBJCOPY="${{ steps.tools.outputs.objcopy }}"
+          export PATH="$WORK/venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+
+          cp "$UPSTREAM/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1ENpuOffload.hpp} "$WORK/"
+
+          echo "==> [0/5] Compiling Rust arm64e libnative_metal_v2_ffi.a (opt-level=${RUST_OPT_LEVEL})..."
+          (
+            cd "$SRC/rust"
+            RUSTFLAGS="-C opt-level=${RUST_OPT_LEVEL}" \
+              cargo "+${RUST_NIGHTLY}" build -p native-metal-v2-ffi --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind
+          )
+
+          rm -rf "$WORK/build-bundle"
+          mkdir -p "$OBJ" "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
+
+          COMMON_FLAGS=(
+            -target arm64e-apple-macos27.0
+            -isysroot "$SDK"
+            -O2 -g -fPIC -fstack-protector-strong
+          )
+
+          echo "==> [1/5] Compiling air-to-nir (arm64e, NM_AIR_HAS_MESA=1, X1-85 enabled)..."
+          python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
+          python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
+          cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
+          cp "$WORK/X1ENpuOffload.hpp" "$OBJ/"
+
+          compile_pids=()
+          AIR_FLAGS=(
+            "${COMMON_FLAGS[@]}"
+            -std=c++20 -DNM_AIR_HAS_MESA=1 -DNDEBUG -DHAVE_FUNC_ATTRIBUTE_PACKED=1
+            -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0
+            -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1
+            -I"$SRC/cpp/air-to-nir/include"
+            -I"$SRC/cpp/air-to-nir/src"
+            -isystem "$MESA_SRC/include"
+            -isystem "$MESA_SRC/src"
+            -isystem "$MESA_SRC/src/compiler"
+            -isystem "$MESA_SRC/src/compiler/nir"
+            -isystem "$MESA_SRC/src/freedreno"
+            -isystem "$MESA_SRC/src/freedreno/common"
+            -isystem "$MESA_SRC/src/freedreno/ir3"
+            -isystem "$MESA_BLD/src"
+            -isystem "$MESA_BLD/src/compiler"
+            -isystem "$MESA_BLD/src/compiler/nir"
+            -isystem "$MESA_BLD/src/freedreno"
+            -isystem "$MESA_BLD/src/freedreno/common"
+            -isystem "$MESA_BLD/src/freedreno/ir3"
+            -isystem "$MESA_BLD/src/freedreno/isa"
+            -isystem "$MESA_BLD/src/util"
+          )
+          for f in air_cache.cpp air_metadata.cpp air_to_nir.cpp air_to_nir_cabi.cpp bitcode_reader.cpp ir3_pipeline.cpp mtlb_parser.cpp; do
+            unit="$SRC/cpp/air-to-nir/src/$f"
+            if [[ -f "$OBJ/air/$f" ]]; then unit="$OBJ/air/$f"; fi
+            xcrun clang++ "${AIR_FLAGS[@]}" -c "$unit" -o "$OBJ/air_${f%.cpp}.o" &
+            compile_pids+=("$!")
+          done
+
+          echo "==> [2/5] Compiling pm4-a740 (arm64e)..."
+          python3 "$WORK/prepare-pm4-sources.py" "$SRC/cpp/pm4-a740/src" "$OBJ/pm4"
+          PM4_FLAGS=(
+            "${COMMON_FLAGS[@]}"
+            -std=c++20 -DNDEBUG
+            -I"$SRC/schema/include"
+            -I"$SRC/cpp/pm4-a740/include"
+            -I"$SRC/cpp/pm4-a740/third_party/mesa-registers"
+            -I"$SRC/cpp/pm4-a740/third_party/mesa-registers/generated"
+            -I"$SRC/cpp/pm4-a740/src"
+          )
+          for f in descriptors_a740.cpp emitter.cpp gmem_a740.cpp ib_writer.cpp sysmem_3d.cpp ubwc_a740.cpp; do
+            unit="$SRC/cpp/pm4-a740/src/$f"
+            if [[ -f "$OBJ/pm4/$f" ]]; then unit="$OBJ/pm4/$f"; fi
+            xcrun clang++ "${PM4_FLAGS[@]}" -c "$unit" -o "$OBJ/pm4_${f%.cpp}.o" &
+            compile_pids+=("$!")
+          done
+
+          echo "==> [3/5] Compiling RustPacBoundary.c & NativeAdrenoMetalV2.mm (arm64e)..."
+          xcrun clang "${COMMON_FLAGS[@]}" -std=c11 -c "$SRC/objc/NativeAdrenoMetalV2/RustPacBoundary.c" -o "$OBJ/RustPacBoundary.o" &
+          compile_pids+=("$!")
+          xcrun clang++ "${COMMON_FLAGS[@]}" -std=c++20 -fobjc-arc -Wno-deprecated-declarations \
+            -I"$SRC/objc/NativeAdrenoMetalV2" \
+            -I"$SRC/schema/include" \
+            -I"$SRC/cpp/pm4-a740/include" \
+            -I"$SRC/cpp/air-to-nir/include" \
+            -c -x objective-c++ "$OBJ/NativeAdrenoMetalV2.mm" -o "$OBJ/NativeAdrenoMetalV2.o" &
+          compile_pids+=("$!")
+
+          failed=0
+          for pid in "${compile_pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          test "$failed" -eq 0
+
+          echo "==> [4/5] Applying PAC symbol renames to arm64e libnative_metal_v2_ffi.a..."
+          "$OBJCOPY" \
+            --redefine-sym=_pthread_create=_nmb_pac_pthread_create \
+            --redefine-sym=__tlv_atexit=_nmb_pac_tlv_atexit \
+            --redefine-sym=_atexit=_nmb_pac_atexit \
+            --redefine-sym=___cxa_atexit=_nmb_pac_cxa_atexit \
+            --redefine-sym=__dyld_register_func_for_add_image=_nmb_pac_dyld_register_func_for_add_image \
+            --redefine-sym=__Unwind_Backtrace=_nmb_pac_Unwind_Backtrace \
+            --redefine-sym=_dlsym=_nmb_pac_dlsym \
+            "$SRC/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a" \
+            "$OBJ/libnative_metal_v2_ffi_pac.a"
+
+          echo "==> [5/5] Linking arm64e NativeAdrenoMetalV2.bundle..."
+          EXE="$BUNDLE/Contents/MacOS/NativeAdrenoMetalV2"
+          MAP="$WORK/build-bundle/NativeAdrenoMetalV2.map"
+          xcrun clang++ "${COMMON_FLAGS[@]}" -bundle \
+            "$OBJ"/NativeAdrenoMetalV2.o \
+            "$OBJ"/RustPacBoundary.o \
+            "$OBJ"/air_*.o \
+            "$OBJ"/pm4_*.o \
+            "$OBJ/libnative_metal_v2_ffi_pac.a" \
+            "$MESA_BLD/src/freedreno/ir3/libfreedreno_ir3.a" \
+            "$MESA_BLD/src/freedreno/isa/libir3encode.a" \
+            "$MESA_BLD/src/freedreno/isa/libir3decode.a" \
+            "$MESA_BLD/src/compiler/isaspec/libisaspec.a" \
+            "$MESA_BLD/src/freedreno/common/libfreedreno_common.a" \
+            "$MESA_BLD/src/compiler/nir/libnir.a" \
+            "$MESA_BLD/src/compiler/libcompiler.a" \
+            "$MESA_BLD/src/util/libmesa_util.a" \
+            "$MESA_BLD/src/c11/impl/libmesa_util_c11.a" \
+            "$MESA_BLD/src/util/libmesa_util_simd.a" \
+            "$MESA_BLD/src/util/blake3/libblake3.a" \
+            -Wl,-map,"$MAP" \
+            -Wl,-dead_strip \
+            -lz -lobjc \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit \
+            -F"$SDK/System/Library/PrivateFrameworks" -framework IOGPU \
+            -o "$EXE"
+
+          python3 "$WORK/rust-pac-rewrite.py" "$EXE" "$MAP" libnative_metal_v2_ffi_pac.a
+          strip -x "$EXE"
+
+          cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>org.x1e.NativeAdrenoMetalV2</string>
+            <key>CFBundleExecutable</key><string>NativeAdrenoMetalV2</string>
+            <key>CFBundlePackageType</key><string>BNDL</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>CFBundleShortVersionString</key><string>1</string>
+            <key>NSPrincipalClass</key><string>NativeAdrenoMetalDevice</string>
+            <key>LSMinimumSystemVersion</key><string>27.0</string>
+          </dict>
+          </plist>
+          PLIST
+
+          codesign --force --sign - --pagesize 4096 --identifier org.x1e.NativeAdrenoMetalV2 "$BUNDLE"
+          codesign --verify --deep --strict --verbose=2 "$BUNDLE"
+
+          file "$EXE" | grep -q "Mach-O 64-bit bundle arm64e"
+          if otool -L "$EXE" | tail -n +2 | grep -Eiq 'vulkan|turnip|llvm|/opt/homebrew|/Users/'; then
+            echo "::error::Unexpected dependency in NativeAdrenoMetalV2:"
+            otool -L "$EXE"
+            exit 1
+          fi
+          otool -L "$EXE"
+          ls -lh "$EXE"
+
+      - name: "[2/4] Build X1EAudio.driver (universal arm64 + arm64e)"
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          OUT="$RUNNER_TEMP/postboot/audio"
+          mkdir -p "$OUT/X1EAudio.driver/Contents/MacOS"
+          cp "$UPSTREAM/tools/stage1-kc/native-audio/hal/Info.plist" "$OUT/X1EAudio.driver/Contents/Info.plist"
+
+          xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64e -arch arm64 \
+            -mmacosx-version-min=14.0 \
+            -I"$UPSTREAM/tools/stage1-kc/native-audio" \
+            -framework CoreAudio -framework CoreFoundation -framework IOKit \
+            "$UPSTREAM/tools/stage1-kc/native-audio/hal/X1EAudioPlugIn.c" \
+            -o "$OUT/X1EAudio.driver/Contents/MacOS/X1EAudio"
+
+          codesign --force --sign - --timestamp=none "$OUT/X1EAudio.driver"
+          codesign --verify --deep --strict --verbose=2 "$OUT/X1EAudio.driver"
+          lipo -info "$OUT/X1EAudio.driver/Contents/MacOS/X1EAudio" | grep -q "arm64"
+          lipo -info "$OUT/X1EAudio.driver/Contents/MacOS/X1EAudio" | grep -q "arm64e"
+          file "$OUT/X1EAudio.driver/Contents/MacOS/X1EAudio"
+
+      - name: "[3/4] Build x1e-vt-encoderd (universal arm64 + arm64e)"
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          WORK="$RUNNER_TEMP/work-video"
+          OUT="$RUNNER_TEMP/postboot/video"
+          mkdir -p "$WORK" "$OUT"
+
+          COMMON_FLAGS=(
+            -std=c++20 -fobjc-arc -O2 -Wall -Wextra -Wno-deprecated-declarations
+            -I"$UPSTREAM/tools/stage1-kc/native-video"
+            -I"$UPSTREAM/tools/stage1-kc/native-video/daemon"
+            -framework Foundation -framework IOKit -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+          )
+          xcrun clang++ -arch arm64  "${COMMON_FLAGS[@]}" "$UPSTREAM/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm" -o "$WORK/x1e-vt-encoderd.arm64"
+          xcrun clang++ -arch arm64e "${COMMON_FLAGS[@]}" "$UPSTREAM/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm" -o "$WORK/x1e-vt-encoderd.arm64e"
+          lipo -create "$WORK/x1e-vt-encoderd.arm64" "$WORK/x1e-vt-encoderd.arm64e" -output "$OUT/x1e-vt-encoderd"
+
+          codesign --force --sign - "$OUT/x1e-vt-encoderd"
+          codesign --verify --strict --verbose=2 "$OUT/x1e-vt-encoderd"
+          lipo -info "$OUT/x1e-vt-encoderd" | grep -q "arm64"
+          lipo -info "$OUT/x1e-vt-encoderd" | grep -q "arm64e"
+          cp "$UPSTREAM/tools/stage1-kc/native-video/daemon/com.x1e.vt-encoderd.plist" "$OUT/"
+          chmod 0755 "$OUT/x1e-vt-encoderd"
+          chmod 0644 "$OUT/com.x1e.vt-encoderd.plist"
+          file "$OUT/x1e-vt-encoderd"
+
+      - name: "[4/4] Build x1e-dp0d (arm64) and collect display helpers"
+        run: |
+          set -euo pipefail
+          UPSTREAM="$RUNNER_TEMP/upstream"
+          OUT="$RUNNER_TEMP/postboot/display"
+          mkdir -p "$OUT"
+
+          xcrun clang -O2 -Wall -Wextra -arch arm64 \
+            "$UPSTREAM/tools/stage1-kc/native-display/x1e-dp0d.c" \
+            -o "$OUT/x1e-dp0d"
+
+          codesign --force --sign - "$OUT/x1e-dp0d"
+          codesign --verify --strict --verbose=2 "$OUT/x1e-dp0d"
+          file "$OUT/x1e-dp0d" | grep -q "Mach-O 64-bit executable arm64"
+
+          cp "$UPSTREAM/tools/stage1-kc/native-display/x1e-display-ready.sh" "$OUT/"
+          cp "$UPSTREAM/tools/stage1-kc/native-display/org.x1e.dp0.plist" "$OUT/"
+          cp "$UPSTREAM/tools/stage1-kc/native-display/org.x1e.display-ready.plist" "$OUT/"
+          chmod 0755 "$OUT/x1e-dp0d" "$OUT/x1e-display-ready.sh"
+          chmod 0644 "$OUT/org.x1e.dp0.plist" "$OUT/org.x1e.display-ready.plist"
+
+      - name: Package artifacts, CDHash report, and SHA256SUMS
+        run: |
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/dist"
+          POST="$RUNNER_TEMP/postboot"
+          V2_DIR="$RUNNER_TEMP/x1e-native-metal/build-bundle"
+          mkdir -p "$DIST"
+
+          cp scripts/install-postboot.sh "$POST/install-postboot.sh"
+          chmod 0755 "$POST/install-postboot.sh"
+
+          (
+            cd "$POST"
+            shasum -a 256 \
+              audio/X1EAudio.driver/Contents/MacOS/X1EAudio \
+              audio/X1EAudio.driver/Contents/Info.plist \
+              video/x1e-vt-encoderd \
+              video/com.x1e.vt-encoderd.plist \
+              display/x1e-dp0d \
+              display/x1e-display-ready.sh \
+              display/org.x1e.dp0.plist \
+              display/org.x1e.display-ready.plist > SHA256SUMS
+          )
+
+          # Package NativeAdrenoMetalV2.bundle.tar.gz directly compatible with YOGA-NO-MAC/x1e-stage/stage-x1e.py
+          tar -C "$V2_DIR" -czf "$DIST/NativeAdrenoMetalV2.bundle.tar.gz" NativeAdrenoMetalV2.bundle
+
+          # Package the 3 post-boot components + installer + inner SHA256SUMS
+          tar -C "$RUNNER_TEMP" -czf "$DIST/x1e-mac-postboot-components.tar.gz" postboot
+
+          # Generate detailed build & signature inventory
+          {
+            echo "=== Build Environment ==="
+            date -u +"UTC %Y-%m-%dT%H:%M:%SZ"
+            sw_vers
+            xcodebuild -version
+            echo "SDK: ${{ steps.env.outputs.sdk_path }} (${{ steps.env.outputs.sdk_version }})"
+            echo "Upstream: https://github.com/${UPSTREAM_REPO} @ ${UPSTREAM_REF}"
+            echo "NativeMetal: ${NATIVEMETAL_COMMIT}"
+            echo "Mesa: ${MESA_COMMIT}"
+            echo "Rust nightly: ${RUST_NIGHTLY} (opt-level=${RUST_OPT_LEVEL})"
+            echo ""
+            for target in \
+              "$V2_DIR/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2" \
+              "$POST/audio/X1EAudio.driver/Contents/MacOS/X1EAudio" \
+              "$POST/video/x1e-vt-encoderd" \
+              "$POST/display/x1e-dp0d"; do
+              echo "=== $(basename "$target") ==="
+              file "$target"
+              lipo -info "$target" 2>&1 || true
+              otool -L "$target"
+              codesign -dvvv "$target" 2>&1 || true
+              echo ""
+            done
+          } > "$DIST/BUILD_INFO.txt"
+
+          (
+            cd "$DIST"
+            shasum -a 256 \
+              NativeAdrenoMetalV2.bundle.tar.gz \
+              x1e-mac-postboot-components.tar.gz \
+              BUILD_INFO.txt > SHA256SUMS
+          )
+
+          echo "=== Output Summary ==="
+          ls -lh "$DIST"
+          cat "$DIST/SHA256SUMS"
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: x1e-mac-components-${{ inputs.upstream_ref || '3563c00' }}
+          path: ${{ runner.temp }}/dist/*
+          retention-days: 30
+          if-no-files-found: error
